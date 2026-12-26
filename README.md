@@ -10,9 +10,9 @@ Dawn Beacons went dark. Hear Elder Maren in Emberwick Village, gather Sun
 Shards across the Vale, relight the beacons, and open the Crown Gate atop
 Crownpeak Castle.
 
-![make.fun bounty](https://make.fun/badge/best-open-world-game-20261224-0000.svg)
-![rank](https://make.fun/badge/best-open-world-game-20261224-0000/zhenyunleo/aurelia-vale-open-world/rank.svg)
-![reward](https://make.fun/badge/best-open-world-game-20261224-0000/zhenyunleo/aurelia-vale-open-world/reward.svg)
+[![make.fun · best-open-world-game-20261224-0000](https://make.fun/badge/best-open-world-game-20261224-0000.svg)](https://make.fun/bounty/best-open-world-game-20261224-0000?utm_source=github&utm_medium=readme&utm_campaign=best-open-world-game-20261224-0000)
+[![rank](https://make.fun/badge/best-open-world-game-20261224-0000/zhenyunleo/aurelia-vale-open-world/rank.svg)](https://make.fun/bounty/best-open-world-game-20261224-0000/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=best-open-world-game-20261224-0000)
+[![reward](https://make.fun/badge/best-open-world-game-20261224-0000/zhenyunleo/aurelia-vale-open-world/reward.svg)](https://make.fun/bounty/best-open-world-game-20261224-0000?utm_source=github&utm_medium=readme&utm_campaign=best-open-world-game-20261224-0000)
 
 ## Run it
 
