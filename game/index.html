@@ -1,0 +1,1211 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Aurelia Vale — The Sunken Crown</title>
+<style>
+  html,body{margin:0;padding:0;height:100%;overflow:hidden;background:#0b1e2e;
+    font-family:Georgia,'Times New Roman',serif;-webkit-user-select:none;user-select:none}
+  #game{display:block;width:100vw;height:100vh;cursor:crosshair}
+  #fallback{position:fixed;inset:0;display:none;place-items:center;color:#ffe9b8;
+    background:radial-gradient(circle at 50% 35%,#1d4e5e,#081826);text-align:center;padding:24px}
+</style>
+</head>
+<body>
+<canvas id="game" aria-label="Aurelia Vale open world game"></canvas>
+<div id="fallback"><div><h1>Aurelia Vale</h1><p>This game needs a desktop browser with Canvas support.</p></div></div>
+<script>
+'use strict';
+/* ============================================================
+   AURELIA VALE — The Sunken Crown
+   An original, offline, single-file open-world adventure.
+   Explore a hand-shaped valley on foot or by wind-skiff, talk to
+   its people, gather Sun Shards, relight the three Dawn Beacons
+   and open the Crown Gate. No network, no libraries, no assets:
+   every pixel below is drawn by this file.
+   ============================================================ */
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+if (!ctx) document.getElementById('fallback').style.display = 'grid';
+
+const WORLD = { w: 3800, h: 2700 };
+const TAU = Math.PI * 2;
+const clamp = (v,a,b)=>Math.max(a,Math.min(b,v));
+const lerp = (a,b,t)=>a+(b-a)*t;
+const dist = (x1,y1,x2,y2)=>Math.hypot(x2-x1,y2-y1);
+const smooth = t=>t*t*(3-2*t);
+
+/* ---------- deterministic random + value noise ---------- */
+let seed = 20261227;
+function rnd(){ seed|=0; seed = seed + 0x6D2B79F5 | 0;
+  let t = Math.imul(seed ^ seed>>>15, 1|seed);
+  t = t + Math.imul(t ^ t>>>7, 61|t) ^ t;
+  return ((t ^ t>>>14)>>>0)/4294967296; }
+const rr = (a,b)=>a+rnd()*(b-a);
+function hash2(x,y){ let h = (Math.imul(x|0,374761393) + Math.imul(y|0,668265263))|0;
+  h = Math.imul(h ^ (h>>>13), 1274126177); return ((h ^ (h>>>16))>>>0)/4294967295; }
+function noise(x,y){
+  const xi=Math.floor(x), yi=Math.floor(y), xf=x-xi, yf=y-yi;
+  const u=smooth(xf), v=smooth(yf);
+  return lerp(lerp(hash2(xi,yi),hash2(xi+1,yi),u),
+              lerp(hash2(xi,yi+1),hash2(xi+1,yi+1),u),v);
+}
+function fbm(x,y){ return noise(x,y)*.55 + noise(x*2.1,y*2.1)*.28 + noise(x*4.3,y*4.3)*.17; }
+
+/* ---------- geography ---------- */
+/* A river winds from the northern peaks to the southern sea. */
+function riverX(y){ return 2050 + Math.sin(y*0.0016)*420 + Math.sin(y*0.0042+1.7)*130; }
+function elevation(x,y){
+  const nx=x/WORLD.w, ny=y/WORLD.h;
+  const island = 1 - Math.pow(Math.abs(nx-.5)*2,3.2)*.85 - Math.pow(Math.abs(ny-.52)*2,3.4)*.8;
+  let e = island*.42 + (fbm(x*.0011,y*.0011)-.5)*.55 - .02;
+  e += Math.exp(-((x-3050)**2+(y-520)**2)/ (2*380**2))*.32;   // Crownpeak (castle hill)
+  e += Math.exp(-((x-620)**2+(y-560)**2)/ (2*520**2))*.34;     // west peaks
+  e += Math.exp(-((x-3300)**2+(y-2050)**2)/ (2*430**2))*.34;  // lighthouse bluff
+  const rd = Math.abs(x-riverX(y));
+  if (y>260) e -= Math.exp(-(rd*rd)/(2*105**2))*.55;           // river carve
+  e -= Math.exp(-((x-1050)**2+(y-2250)**2)/(2*620**2))*.4;    // Mirror Lake basin
+  /* flatten ground under landmarks so every site sits on walkable land */
+  const flat=(cx,cy,r,t)=>{ const d=Math.hypot(x-cx,y-cy);
+    if (d<r) e=lerp(t,e,smooth(clamp(d/r,0,1))); };
+  flat(1500,1500,460,.36); flat(3050,560,340,.58); flat(620,560,300,.6); flat(3320,2030,300,.44);
+  flat(760,1180,300,.38); flat(1050,880,320,.36);
+  flat(1880,980,220,.4); flat(820,1620,220,.4); flat(3180,1880,220,.42);
+  flat(2620,1960,240,.36);
+  return e;
+}
+const isWater = (x,y)=>elevation(x,y) < 0.16;
+const LANDMARKS = [
+  {name:'Emberwick Village', x:1500,y:1500, icon:'⌂'},
+  {name:'Crownpeak Castle',  x:3050,y:520,  icon:'♜'},
+  {name:'Tidewatch Lighthouse',x:3320,y:2030,icon:'✦'},
+  {name:'Mirror Lake',       x:1050,y:2250, icon:'◍'},
+  {name:'The Old Windmill',  x:760, y:1180, icon:'✿'},
+  {name:'Whisperwood',       x:700, y:1750, icon:'♣'},
+  {name:'Crown Gate',        x:3050,y:300,  icon:'♛'},
+];
+const BEACONS = [
+  {name:'Beacon of the Ford',   x:1880,y:980,  lit:false},
+  {name:'Beacon of Whisperwood',x:820, y:1620, lit:false},
+  {name:'Beacon of the Bluff',  x:3180,y:1880, lit:false},
+];
+const SHARD_SPOTS = [[1180,1320],[1720,760],[2380,1180],[2720,760],[3320,1120],
+  [560,900],[900,1900],[1320,2050],[2250,2050],[2920,1580],[3480,560],[520,1420]];
+
+/* ---------- world dressing (placed once, deterministically) ---------- */
+const trees=[], flowers=[], rocks=[], houses=[], npcs=[], wisps=[], birds=[], sheep=[];
+const VILLAGE = {x:1500,y:1500};
+function clearOf(x,y,d){ return dist(x,y,VILLAGE.x,VILLAGE.y)>d; }
+for (let i=0;i<2600 && trees.length<620;i++){
+  const x=rr(90,WORLD.w-90), y=rr(90,WORLD.h-90), e=elevation(x,y);
+  if (e<.24||e>.78||!clearOf(x,y,300)) continue;
+  if (LANDMARKS.some(l=>dist(x,y,l.x,l.y)<185)) continue;
+  if (BEACONS.some(b=>dist(x,y,b.x,b.y)<150)) continue;
+  if (dist(x,y,3050,560)<330) continue;
+  if (Math.abs(x-riverX(y))<120) continue;
+  const forest = fbm(x*.0009+9,y*.0009+3);
+  if (forest<.42 && rnd()<.75) continue;
+  trees.push({x,y,s:rr(.75,1.5),kind:rnd()<.42?'pine':'oak',hue:rr(-14,18),ph:rr(0,TAU)});
+}
+for (let i=0;i<1500;i++){
+  const x=rr(60,WORLD.w-60), y=rr(60,WORLD.h-60), e=elevation(x,y);
+  if (e<.2||e>.7) continue;
+  flowers.push({x,y,c:['#ffd166','#ff8fab','#cdb4f6','#ffffff','#ffb703'][i%5],s:rr(1.6,3.2)});
+}
+for (let i=0;i<260;i++){
+  const x=rr(60,WORLD.w-60), y=rr(60,WORLD.h-60), e=elevation(x,y);
+  if (e<.44 && rnd()<.82) continue;
+  rocks.push({x,y,s:rr(5,17),a:rr(0,TAU),shade:rr(.8,1.15)});
+}
+const HOUSE_DEFS = [
+  [-210,-150,1.15,'#b5452f'],[-60,-205,1,'#7a4a8c'],[120,-170,1.25,'#2f6f8f'],
+  [235,-60,1,'#b5452f'],[-255,30,1.05,'#2e7d5b'],[250,110,1.15,'#c98a2d'],
+  [-140,190,1,'#8c4a6e'],[60,225,1.2,'#b5452f'],[215,235,.95,'#2f6f8f'],
+  [-330,-40,.9,'#c98a2d'],[340,-190,.9,'#2e7d5b'],
+];
+for (const [dx,dy,s,roof] of HOUSE_DEFS)
+  houses.push({x:VILLAGE.x+dx,y:VILLAGE.y+dy,s,roof,ph:rr(0,TAU)});
+houses.push({x:900,y:1010,s:1.1,roof:'#b5452f',ph:1});      // windmill cottage
+houses.push({x:2620,y:1960,s:1.05,roof:'#2f6f8f',ph:2});    // ferry house
+houses.push({x:3180,y:2180,s:1,roof:'#b5452f',ph:3});       // lighthouse cottage
+
+const NPC_DEFS = [
+  ['Elder Maren','village elder','#8c4a6e','The Crown sank when the beacons went dark, child. Bring me light, and the Vale will remember itself.'],
+  ['Bram the Baker','baker','#c98a2d','Sun Shards? They hum near water and old stone. Also near my ovens, but those are just buns.'],
+  ['Pip','goose herder','#2e7d5b','I saw a shard glitter by Mirror Lake! The geese saw it too. The geese see everything.'],
+  ['Sella','ferrywoman','#2f6f8f','No ferry since the river rose — but that wind-skiff of yours? She flies over water like a gull. Press F beside her.'],
+  ['Old Tam','windmill keeper','#7a4a8c','When the mill sails turn against the wind, a storm is thinking about visiting.'],
+  ['Wren','mapmaker','#b5452f','I charted every landmark in the Vale. Press M and the whole valley is yours.'],
+  ['Captain Ivo','castle guard','#44546e','Crownpeak stands empty, yet the gate still watches. Light the beacons and it may open.'],
+  ['Noor','lighthouse keeper','#d97706','My lamp keeps the ships safe. The beacons keep something older safe.'],
+  ['Fenn','herbalist','#3f7d44','Whisperwood is kind if you walk softly. The wisps, less so — a bolt of light (click) settles them.'],
+  ['Little Jun','dreamer','#e0658a','When I grow up I will ride the skiff to the moon. You can borrow the idea.'],
+];
+NPC_DEFS.forEach((d,i)=>{
+  const home = i<6 ? {x:VILLAGE.x+rr(-260,260),y:VILLAGE.y+rr(-240,260)}
+    : [{x:2920,y:640},{x:3260,y:2110},{x:760,y:1700},{x:1500,y:1330}][i-6];
+  npcs.push({name:d[0],role:d[1],color:d[2],line:d[3],x:home.x,y:home.y,
+    hx:home.x,hy:home.y,tx:home.x,ty:home.y,wait:rr(0,4),ph:rr(0,TAU),face:1,moving:false});
+});
+for (let i=0;i<9;i++){
+  let x,y,tries=0;
+  do { x=rr(300,WORLD.w-300); y=rr(300,WORLD.h-300); } while(isWater(x,y)&&++tries<40);
+  wisps.push({x,y,hp:2,ph:rr(0,TAU),vx:0,vy:0,alive:true,respawn:0});
+}
+for (let i=0;i<26;i++) birds.push({x:rr(0,WORLD.w),y:rr(0,WORLD.h),vx:rr(14,30)*(rnd()<.5?-1:1),ph:rr(0,TAU)});
+for (let i=0;i<14;i++) sheep.push({x:1050+rr(-260,260),y:880+rr(-170,170),ph:rr(0,TAU),tx:0,ty:0,wait:rr(0,5)});
+sheep.forEach(s=>{s.tx=s.x;s.ty=s.y;});
+
+/* ---------- pre-rendered terrain ---------- */
+const terrain = document.createElement('canvas');
+terrain.width = WORLD.w/2; terrain.height = WORLD.h/2;
+(function paintTerrain(){
+  const g = terrain.getContext('2d');
+  const img = g.createImageData(terrain.width, terrain.height);
+  const d = img.data;
+  const mix=(a,b,t)=>[lerp(a[0],b[0],t),lerp(a[1],b[1],t),lerp(a[2],b[2],t)];
+  for (let py=0;py<terrain.height;py++) for (let px=0;px<terrain.width;px++){
+    const x=px*2, y=py*2, e=elevation(x,y);
+    const m=fbm(x*.002+40,y*.002+7), grain=hash2(px,py)*14-7;
+    let c;
+    if (e<0.16){ const t=clamp(e/0.16,0,1);
+      c=mix([16,74,110],[64,164,196],t*t);                       // sea → shallows
+      if (t>.86) c=mix(c,[168,224,214],(t-.86)*5);
+    } else if (e<0.205) c=mix([238,214,160],[226,196,132],m);    // sand
+    else if (e<0.52)  c=mix([86,158,84],[140,196,96],clamp((e-.2)*2.2,0,1)*.7+m*.3);
+    else if (e<0.68)  c=mix([110,168,92],[150,158,110],(e-.52)*4);
+    else if (e<0.82)  c=mix([128,124,118],[168,162,152],(e-.68)*5);
+    else c=mix([196,200,208],[250,252,255],clamp((e-.82)*6,0,1)); // snow
+    if (e>=0.205 && e<0.62 && m>.62) c=mix(c,[58,120,70],(m-.62)*1.4); // meadow patches
+    const i=(py*terrain.width+px)*4;
+    d[i]=clamp(c[0]+grain,0,255); d[i+1]=clamp(c[1]+grain,0,255);
+    d[i+2]=clamp(c[2]+grain,0,255); d[i+3]=255;
+  }
+  g.putImageData(img,0,0);
+  /* roads: village → ford → castle, village → windmill, village → bluff */
+  g.lineCap='round'; g.lineJoin='round';
+  const road=(pts,w,col)=>{ g.strokeStyle=col; g.lineWidth=w; g.beginPath();
+    g.moveTo(pts[0][0]/2,pts[0][1]/2);
+    for (let i=1;i<pts.length-1;i++){
+      const xc=(pts[i][0]+pts[i+1][0])/4, yc=(pts[i][1]+pts[i+1][1])/4;
+      g.quadraticCurveTo(pts[i][0]/2,pts[i][1]/2,xc,yc);
+    }
+    g.stroke(); };
+  const routes=[
+    [[1500,1500],[1760,1240],[1880,980],[2260,820],[2680,640],[2980,560]],
+    [[1500,1500],[1180,1320],[900,1180],[770,1170]],
+    [[1500,1500],[1960,1660],[2440,1880],[2920,1960],[3260,2040]],
+    [[1500,1500],[1280,1880],[1080,2160]],
+    [[1500,1500],[1120,1620],[840,1620]],
+  ];
+  for (const r of routes){ road(r,15,'rgba(196,164,110,.55)'); road(r,9,'rgba(222,192,138,.8)'); }
+  /* village plaza */
+  g.fillStyle='rgba(226,205,165,.9)';
+  g.beginPath(); g.ellipse(VILLAGE.x/2,VILLAGE.y/2,95,72,0,0,TAU); g.fill();
+  g.strokeStyle='rgba(170,140,95,.8)'; g.lineWidth=3;
+  for (let i=0;i<3;i++){ g.beginPath(); g.ellipse(VILLAGE.x/2,VILLAGE.y/2,95-i*26,72-i*19,0,0,TAU); g.stroke(); }
+})();
+/* ---------- game state ---------- */
+const params = new URLSearchParams(location.search);
+const shot = params.get('shot');
+const player = { x:1500, y:1620, vx:0, vy:0, face:1, moving:false, walk:0,
+  hp:100, stamina:100, shards:0, mounted:false, dashCd:0, hurtCd:0 };
+const skiff = { x:1665, y:1560, angle:-.5 };
+const shards = SHARD_SPOTS.map(([x,y],i)=>({x,y,taken:false,ph:i*1.3}));
+const cam = { x:player.x, y:player.y, zoom:1 };
+const game = { t:0, dayT:.34, weather:'clear', weatherT:50, stage:0, kills:0,
+  talked:new Set(), dialogue:null, toast:null, toastT:0, waypoint:null,
+  showMap:false, showHelp:false, won:false, started:performance.now(), rain:0 };
+const particles=[], bolts=[], floaters=[];
+const keys = {};
+let mouse = {x:0,y:0,down:false};
+
+const QUESTS = [
+  {title:'The Sunken Crown', text:'Speak with Elder Maren in Emberwick Village', target:()=>npcs[0]},
+  {title:'Shards of Morning', text:'Gather Sun Shards', target:()=>nearestShard()},
+  {title:'Three Dawn Beacons', text:'Relight the beacons (3 shards each)', target:()=>BEACONS.find(b=>!b.lit)},
+  {title:'The Crown Gate', text:'Enter the Crown Gate on Crownpeak', target:()=>LANDMARKS[6]},
+  {title:'Keeper of the Vale', text:'The Vale is yours — keep exploring!', target:null},
+];
+function nearestShard(){ let best=null,bd=1e9;
+  for (const s of shards) if(!s.taken){ const d=dist(player.x,player.y,s.x,s.y);
+    if(d<bd){bd=d;best=s;} } return best; }
+function toast(msg){ game.toast=msg; game.toastT=4.2; }
+function burst(x,y,color,n=18,spd=90,life=.8,size=3){
+  for(let i=0;i<n;i++){ const a=rr(0,TAU), v=rr(spd*.25,spd);
+    particles.push({x,y,vx:Math.cos(a)*v,vy:Math.sin(a)*v-30,life:rr(life*.5,life),
+      max:life,color,size:rr(size*.5,size)}); } }
+function floater(x,y,text,color='#ffe9a8'){ floaters.push({x,y,text,color,life:1.6}); }
+
+/* screenshot staging: ?shot=village|castle|night|map renders a real,
+   playable moment of the game (used for the entry screenshots). */
+if (shot==='castle'){ player.x=2830; player.y=870; game.shotZoom=.72; cam.zoom=.72; game.stage=2; player.shards=6;
+  BEACONS[0].lit=true; game.dayT=.72; skiff.x=2730; skiff.y=950; }
+if (shot==='night'){ player.x=3090; player.y=2010; game.stage=2; player.shards=4;
+  BEACONS[2].lit=true; game.dayT=.93; game.weather='rain'; skiff.x=3060; skiff.y=2040; }
+if (shot==='map'){ player.x=2050; player.y=1250; game.stage=1; player.shards=3;
+  game.dayT=.42; game.showMap=true; skiff.x=1980; skiff.y=1330; }
+if (shot==='village'){ game.dayT=.36; }
+cam.x=player.x; cam.y=player.y;
+
+/* ---------- input ---------- */
+addEventListener('keydown',e=>{
+  keys[e.key.toLowerCase()]=true;
+  if ([' ','arrowup','arrowdown','arrowleft','arrowright'].includes(e.key.toLowerCase())) e.preventDefault();
+  const k=e.key.toLowerCase();
+  if (k==='e') interact();
+  if (k==='f') toggleMount();
+  if (k==='m') game.showMap=!game.showMap;
+  if (k==='h') game.showHelp=!game.showHelp;
+  if (k==='t'){ game.dayT=(game.dayT+.125)%1; toast(clockLabel()); }
+  if (k==='r'){ cycleWeather(); }
+  if (k===' ' && player.dashCd<=0 && player.stamina>18){
+    player.dashCd=1.1; player.stamina-=18;
+    const a=Math.atan2(player.vy,player.vx)||0;
+    player.vx+=Math.cos(a)*520; player.vy+=Math.sin(a)*520;
+    burst(player.x,player.y-14,'#bfe8ff',14,70,.5,2.5);
+  }
+});
+addEventListener('keyup',e=>{ keys[e.key.toLowerCase()]=false; });
+canvas.addEventListener('mousemove',e=>{ mouse.x=e.clientX; mouse.y=e.clientY; });
+canvas.addEventListener('mousedown',e=>{
+  mouse.down=true;
+  if (e.button===2){ const w=screenToWorld(e.clientX,e.clientY);
+    game.waypoint={x:clamp(w.x,60,WORLD.w-60),y:clamp(w.y,60,WORLD.h-60)};
+    toast('Route marked — right-click sets a waypoint'); }
+  else castBolt(e.clientX,e.clientY);
+});
+addEventListener('mouseup',()=>mouse.down=false);
+canvas.addEventListener('contextmenu',e=>e.preventDefault());
+function resize(){ const dpr=Math.min(devicePixelRatio||1,2);
+  canvas.width=innerWidth*dpr; canvas.height=innerHeight*dpr;
+  ctx.setTransform(dpr,0,0,dpr,0,0); }
+addEventListener('resize',resize); resize();
+
+function screenToWorld(sx,sy){
+  return { x:cam.x+(sx-innerWidth/2)/cam.zoom, y:cam.y+(sy-innerHeight/2)/cam.zoom }; }
+function clockLabel(){
+  const h=Math.floor(game.dayT*24), m=Math.floor((game.dayT*24-h)*60);
+  const names=['Deep night','Dawn','Morning','Midday','Afternoon','Golden hour','Dusk','Night'];
+  return names[Math.floor(game.dayT*8)%8]+' · '+String(h).padStart(2,'0')+':'+String(m).padStart(2,'0');
+}
+function cycleWeather(){
+  game.weather = game.weather==='clear' ? 'rain' : game.weather==='rain' ? 'fog' : 'clear';
+  game.weatherT=60; toast('Weather: '+game.weather);
+}
+function castBolt(sx,sy){
+  const w=screenToWorld(sx,sy), a=Math.atan2(w.y-(player.y-26),w.x-player.x);
+  bolts.push({x:player.x+Math.cos(a)*16,y:player.y-26+Math.sin(a)*16,
+    vx:Math.cos(a)*720,vy:Math.sin(a)*720,life:.85});
+  burst(player.x,player.y-26,'#ffe27a',6,60,.35,2);
+}
+function toggleMount(){
+  if (player.mounted){ player.mounted=false;
+    skiff.x=player.x+34*player.face; skiff.y=player.y+10;
+    toast('You step off the wind-skiff'); }
+  else if (dist(player.x,player.y,skiff.x,skiff.y)<95){
+    player.mounted=true; burst(player.x,player.y,'#bfe8ff',16,80,.6,2.5);
+    toast('Aboard the wind-skiff — she crosses water and land alike'); }
+  else toast('The wind-skiff is not beside you (follow the ⛵ marker)');
+}
+function interact(){
+  if (game.dialogue){ game.dialogue=null; return; }
+  for (const b of BEACONS) if (!b.lit && dist(player.x,player.y,b.x,b.y)<105){
+    if (player.shards>=3){ player.shards-=3; b.lit=true;
+      burst(b.x,b.y-120,'#ffb703',70,170,1.6,4); burst(b.x,b.y-60,'#fff3c4',40,110,1.2,3);
+      toast(b.name+' blazes again! ('+BEACONS.filter(x=>x.lit).length+'/3)');
+      if (BEACONS.every(x=>x.lit)){ game.stage=3;
+        toast('All beacons lit — the Crown Gate is open!'); } }
+    else toast(b.name+' needs 3 Sun Shards (you carry '+player.shards+')');
+    return;
+  }
+  for (const n of npcs) if (dist(player.x,player.y,n.x,n.y)<78){
+    game.dialogue={name:n.name+' · '+n.role, text:n.line};
+    if (!game.talked.has(n.name)){ game.talked.add(n.name);
+      floater(n.x,n.y-64,'♥','#ff8fab'); }
+    if (n===npcs[0] && game.stage===0){ game.stage=1;
+      toast('Quest updated: gather 8 Sun Shards across the Vale'); }
+    return;
+  }
+  const lm = LANDMARKS.find(l=>dist(player.x,player.y,l.x,l.y)<110);
+  if (lm) toast(lm.icon+' '+lm.name);
+}
+/* ---------- simulation ---------- */
+let last=performance.now();
+function update(dt){
+  game.t+=dt;
+  game.dayT=(game.dayT+dt/420)%1;                       // 7-minute day
+  game.weatherT-=dt;
+  if (game.weatherT<0){ game.weather=['clear','clear','rain','fog'][Math.floor(rnd()*4)];
+    game.weatherT=rr(45,90); }
+  game.rain=lerp(game.rain, game.weather==='rain'?1:0, dt*1.5);
+  if (game.toastT>0) game.toastT-=dt;
+  player.dashCd-=dt; player.hurtCd-=dt;
+
+  /* movement */
+  let ix=0,iy=0;
+  if (keys['a']||keys['arrowleft']) ix-=1;
+  if (keys['d']||keys['arrowright']) ix+=1;
+  if (keys['w']||keys['arrowup']) iy-=1;
+  if (keys['s']||keys['arrowdown']) iy+=1;
+  if ((ix||iy) && game.waypoint) game.waypoint=null;
+  if (!ix && !iy && game.waypoint){
+    const dx=game.waypoint.x-player.x, dy=game.waypoint.y-player.y, d=Math.hypot(dx,dy);
+    if (d<26) game.waypoint=null; else { ix=dx/d; iy=dy/d; }
+  }
+  const sprint=(keys['shift']) && player.stamina>1 && !player.mounted;
+  const inWater=isWater(player.x,player.y) && !player.mounted;
+  const speed=player.mounted?430:sprint?330:inWater?120:215;
+  const len=Math.hypot(ix,iy)||1;
+  const accel=player.mounted?2.2:7;
+  player.vx=lerp(player.vx, ix/len*speed*(ix||iy?1:0), clamp(dt*accel,0,1));
+  player.vy=lerp(player.vy, iy/len*speed*(ix||iy?1:0), clamp(dt*accel,0,1));
+  let nx=clamp(player.x+player.vx*dt,50,WORLD.w-50);
+  let ny=clamp(player.y+player.vy*dt,50,WORLD.h-50);
+  if (!player.mounted && elevation(nx,ny)>0.86){ nx=player.x; ny=player.y; } // too steep
+  player.x=nx; player.y=ny;
+  player.moving=Math.hypot(player.vx,player.vy)>24;
+  if (player.moving){ player.walk+=dt*Math.hypot(player.vx,player.vy)*.055;
+    if (Math.abs(player.vx)>8) player.face=player.vx>0?1:-1; }
+  if (sprint&&player.moving) player.stamina=Math.max(0,player.stamina-dt*26);
+  else player.stamina=Math.min(100,player.stamina+dt*17);
+  if (player.mounted){ skiff.x=player.x; skiff.y=player.y;
+    if (player.moving) skiff.angle=Math.atan2(player.vy,player.vx);
+    if (rnd()<dt*22) particles.push({x:player.x-Math.cos(skiff.angle)*34,
+      y:player.y-Math.sin(skiff.angle)*34+8,vx:rr(-16,16),vy:rr(6,30),
+      life:.7,max:.7,color:'rgba(190,232,255,.8)',size:rr(2,4)}); }
+  player.hp=Math.min(100,player.hp+dt*1.6);
+
+  /* camera */
+  cam.zoom=lerp(cam.zoom, game.shotZoom||(player.mounted?.82:1), dt*2);
+  cam.x=lerp(cam.x, player.x+player.vx*.22, clamp(dt*3.4,0,1));
+  cam.y=lerp(cam.y, player.y+player.vy*.22-30, clamp(dt*3.4,0,1));
+  const vw=innerWidth/cam.zoom, vh=innerHeight/cam.zoom;
+  cam.x=clamp(cam.x, Math.min(vw/2,WORLD.w/2), Math.max(WORLD.w-vw/2,WORLD.w/2));
+  cam.y=clamp(cam.y, Math.min(vh/2,WORLD.h/2), Math.max(WORLD.h-vh/2,WORLD.h/2));
+
+  /* NPCs wander their home patch */
+  for (const n of npcs){
+    n.wait-=dt;
+    if (n.wait<0){ n.tx=n.hx+rr(-170,170); n.ty=n.hy+rr(-150,150); n.wait=rr(3,8);
+      if (dist(n.tx,n.ty,VILLAGE.x,VILLAGE.y)<105){ n.tx+=140; n.ty+=90; } }
+    const d=dist(n.x,n.y,n.tx,n.ty);
+    n.moving=d>8 && dist(n.x,n.y,player.x,player.y)>70;
+    if (n.moving){ const a=Math.atan2(n.ty-n.y,n.tx-n.x);
+      n.x+=Math.cos(a)*44*dt; n.y+=Math.sin(a)*44*dt;
+      n.face=Math.cos(a)>=0?1:-1; n.ph+=dt*7; }
+  }
+  for (const s of sheep){ s.wait-=dt;
+    if (s.wait<0){ s.tx=s.x+rr(-120,120); s.ty=s.y+rr(-90,90); s.wait=rr(2,7); }
+    const d=dist(s.x,s.y,s.tx,s.ty);
+    if (d>6){ const a=Math.atan2(s.ty-s.y,s.tx-s.x);
+      s.x+=Math.cos(a)*26*dt; s.y+=Math.sin(a)*26*dt; s.ph+=dt*8; } }
+  for (const b of birds){ b.x+=b.vx*dt; b.y+=Math.sin(game.t+b.ph)*9*dt;
+    if (b.x<-60)b.x=WORLD.w+60; if (b.x>WORLD.w+60)b.x=-60; }
+
+  /* shards */
+  for (const s of shards) if (!s.taken && dist(player.x,player.y,s.x,s.y)<52){
+    s.taken=true; player.shards++;
+    burst(s.x,s.y-26,'#ffd166',34,130,1,3.5);
+    floater(s.x,s.y-58,'☀ Sun Shard ('+player.shards+')');
+    if (game.stage===1 && player.shards>=8){ game.stage=2;
+      toast('You carry enough light — relight the three Dawn Beacons'); }
+    else if (game.stage===1) toast('Sun Shard gathered — '+player.shards+'/8 for the beacons');
+  }
+  /* wisps hunt at dusk & night, drift otherwise */
+  const dark=darkness();
+  for (const w of wisps){
+    if (!w.alive){ w.respawn-=dt; if (w.respawn<0){ w.alive=true; w.hp=2; } continue; }
+    const d=dist(w.x,w.y,player.x,player.y);
+    const a=Math.atan2(player.y-w.y,player.x-w.x);
+    const sp=dark>.25&&d<560?96:26;
+    w.vx=lerp(w.vx,Math.cos(a)*sp+Math.sin(game.t*2+w.ph)*22,dt*2);
+    w.vy=lerp(w.vy,Math.sin(a)*sp+Math.cos(game.t*1.7+w.ph)*22,dt*2);
+    w.x+=w.vx*dt; w.y+=w.vy*dt;
+    if (d<40 && player.hurtCd<=0 && !player.mounted){
+      player.hp-=9; player.hurtCd=1; burst(player.x,player.y-24,'#9b7bff',16,90,.6,3);
+      floater(player.x,player.y-66,'The wisp chills you!','#cdb4f6');
+      if (player.hp<=0){ player.hp=100; player.x=VILLAGE.x; player.y=VILLAGE.y+120;
+        player.mounted=false; toast('You wake by the village fountain, dawn in your hair'); }
+    }
+  }
+  for (let i=bolts.length-1;i>=0;i--){ const b=bolts[i];
+    b.x+=b.vx*dt; b.y+=b.vy*dt; b.life-=dt;
+    particles.push({x:b.x,y:b.y,vx:rr(-20,20),vy:rr(-20,20),life:.3,max:.3,
+      color:'#ffe27a',size:2.4});
+    let hit=false;
+    for (const w of wisps) if (w.alive && dist(b.x,b.y,w.x,w.y-18)<34){
+      w.hp--; hit=true; burst(w.x,w.y-18,'#cdb4f6',22,120,.7,3);
+      if (w.hp<=0){ w.alive=false; w.respawn=26; game.kills++;
+        burst(w.x,w.y-18,'#ffd166',40,150,1,3.5);
+        floater(w.x,w.y-56,'✦ wisp banished'); }
+      break; }
+    if (hit||b.life<0) bolts.splice(i,1);
+  }
+  for (let i=particles.length-1;i>=0;i--){ const p=particles[i];
+    p.x+=p.vx*dt; p.y+=p.vy*dt; p.vy+=46*dt; p.life-=dt;
+    if (p.life<0) particles.splice(i,1); }
+  for (let i=floaters.length-1;i>=0;i--){ const f=floaters[i];
+    f.y-=34*dt; f.life-=dt; if (f.life<0) floaters.splice(i,1); }
+
+  /* Crown Gate */
+  if (game.stage===3 && dist(player.x,player.y,3050,300)<95 && !game.won){
+    game.won=true; game.stage=4;
+    for (let i=0;i<5;i++) burst(3050+rr(-160,160),300+rr(-120,40),
+      ['#ffd166','#ff8fab','#8ecae6','#b7e4a8','#cdb4f6'][i],60,220,1.8,4);
+    toast('♛ The Crown Gate opens — Aurelia Vale is dawn-lit once more!');
+  }
+}
+function darkness(){ /* 0 = noon, 1 = midnight */
+  const sun=Math.sin((game.dayT-.25)*TAU);
+  return clamp(.5-sun*.72,0,1);
+}
+function sunTint(){
+  const d=darkness(), golden=clamp(1-Math.abs(Math.sin((game.dayT-.25)*TAU))*2.4,0,1)*(1-d);
+  return {d,golden};
+}
+
+/* ---------- drawing helpers ---------- */
+function shadow(x,y,rx,ry,a=.24){ ctx.fillStyle='rgba(20,40,30,'+a+')';
+  ctx.beginPath(); ctx.ellipse(x,y,rx,ry,0,0,TAU); ctx.fill(); }
+function roundRect(x,y,w,h,r){ ctx.beginPath();
+  ctx.moveTo(x+r,y); ctx.arcTo(x+w,y,x+w,y+h,r); ctx.arcTo(x+w,y+h,x,y+h,r);
+  ctx.arcTo(x,y+h,x,y,r); ctx.arcTo(x,y,x+w,y,r); ctx.closePath(); }
+function label(x,y,text,size=13,color='#fff8e6'){
+  ctx.font='600 '+size+'px Georgia,serif'; ctx.textAlign='center';
+  ctx.lineWidth=3.5; ctx.strokeStyle='rgba(24,36,28,.75)';
+  ctx.strokeText(text,x,y); ctx.fillStyle=color; ctx.fillText(text,x,y); }
+function glow(x,y,r,color,a){
+  const g=ctx.createRadialGradient(x,y,0,x,y,r);
+  g.addColorStop(0,color.replace('A',String(a)));
+  g.addColorStop(1,color.replace('A','0'));
+  ctx.fillStyle=g; ctx.beginPath(); ctx.arc(x,y,r,0,TAU); ctx.fill(); }
+
+function drawTree(t){
+  const sway=Math.sin(game.t*1.1+t.ph)*2.2, s=t.s;
+  shadow(t.x+8*s,t.y+4,20*s,7*s,.2);
+  ctx.strokeStyle='#6b4a2f'; ctx.lineWidth=5*s; ctx.lineCap='round';
+  ctx.beginPath(); ctx.moveTo(t.x,t.y); ctx.lineTo(t.x+sway*.4,t.y-20*s); ctx.stroke();
+  if (t.kind==='pine'){
+    for (let i=0;i<3;i++){ const w=(34-i*8)*s, yy=t.y-(16+i*17)*s;
+      ctx.fillStyle='hsl('+(138+t.hue)+' 42% '+(24+i*5)+'%)';
+      ctx.beginPath(); ctx.moveTo(t.x+sway*(i+1)*.5,yy-30*s);
+      ctx.lineTo(t.x-w/1.4,yy); ctx.lineTo(t.x+w/1.4,yy); ctx.closePath(); ctx.fill(); }
+  } else {
+    const blobs=[[0,-46,27],[-19,-34,19],[19,-34,20],[0,-30,22]];
+    for (const [dx,dy,r] of blobs){
+      ctx.fillStyle='hsl('+(104+t.hue)+' 48% '+(30+((dx+dy)%7+7)%7*2)+'%)';
+      ctx.beginPath(); ctx.arc(t.x+dx*s+sway,t.y+dy*s,r*s,0,TAU); ctx.fill(); }
+    ctx.fillStyle='hsla('+(92+t.hue)+' 62% 52% / .8)';
+    ctx.beginPath(); ctx.arc(t.x-8*s+sway,t.y-52*s,13*s,0,TAU); ctx.fill();
+    if (hash2(t.x,t.y)>.72){ ctx.fillStyle='#ff8fab';
+      for (let i=0;i<5;i++){ ctx.beginPath();
+        ctx.arc(t.x+Math.sin(i*2.4+t.ph)*20*s+sway,t.y-42*s+Math.cos(i*1.9)*13*s,2.6*s,0,TAU); ctx.fill(); } }
+  }
+}
+function drawHouse(h){
+  const s=h.s, w=86*s, hh=58*s, dark=darkness();
+  shadow(h.x+12*s,h.y+8,w*.58,13*s,.26);
+  ctx.fillStyle='#f3e2c2'; roundRect(h.x-w/2,h.y-hh,w,hh,5*s); ctx.fill();
+  ctx.fillStyle='rgba(160,120,80,.35)';
+  for (let i=0;i<4;i++) ctx.fillRect(h.x-w/2+6*s+i*20*s,h.y-hh+8*s,3*s,hh-12*s);
+  /* roof */
+  ctx.fillStyle=h.roof; ctx.beginPath();
+  ctx.moveTo(h.x-w/2-13*s,h.y-hh+4*s); ctx.lineTo(h.x,h.y-hh-44*s);
+  ctx.lineTo(h.x+w/2+13*s,h.y-hh+4*s); ctx.closePath(); ctx.fill();
+  ctx.fillStyle='rgba(255,255,255,.20)'; ctx.beginPath();
+  ctx.moveTo(h.x,h.y-hh-44*s); ctx.lineTo(h.x+w/2+13*s,h.y-hh+4*s);
+  ctx.lineTo(h.x,h.y-hh+4*s); ctx.closePath(); ctx.fill();
+  /* chimney + smoke */
+  ctx.fillStyle='#9a7b63'; ctx.fillRect(h.x+22*s,h.y-hh-38*s,11*s,24*s);
+  for (let i=0;i<3;i++){ const p=((game.t*.22+h.ph+i/3)%1);
+    ctx.fillStyle='rgba(245,248,250,'+(.34*(1-p))+')';
+    ctx.beginPath(); ctx.arc(h.x+27*s+p*20,h.y-hh-42*s-p*46,(5+p*11)*s,0,TAU); ctx.fill(); }
+  /* door + glowing windows */
+  ctx.fillStyle='#6b4a2f'; roundRect(h.x-10*s,h.y-32*s,20*s,32*s,8*s); ctx.fill();
+  ctx.fillStyle='#ffd166'; ctx.beginPath(); ctx.arc(h.x+5*s,h.y-16*s,2.2*s,0,TAU); ctx.fill();
+  for (const dx of [-30,30]){
+    ctx.fillStyle=dark>.18?'#ffca5f':'#9fd4e8';
+    roundRect(h.x+dx*s-8*s,h.y-42*s,16*s,18*s,3*s); ctx.fill();
+    ctx.strokeStyle='#6b4a2f'; ctx.lineWidth=2*s; ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(h.x+dx*s,h.y-42*s); ctx.lineTo(h.x+dx*s,h.y-24*s); ctx.stroke();
+    if (dark>.18) glow(h.x+dx*s,h.y-33*s,34*s,'rgba(255,190,80,A)',.35*dark);
+  }
+  /* flower boxes */
+  ctx.fillStyle='#e0658a';
+  for (const dx of [-34,-26,26,34]){ ctx.beginPath();
+    ctx.arc(h.x+dx*s,h.y-20*s,3*s,0,TAU); ctx.fill(); }
+}
+function drawCharacter(x,y,face,walk,moving,cloak,skin,hat,scale=1,isPlayer=false){
+  const bob=moving?Math.abs(Math.sin(walk))*3.4:Math.sin(game.t*2+x)*.8;
+  const s=scale;
+  shadow(x,y+3,15*s,5.5*s,.28);
+  /* legs */
+  ctx.strokeStyle='#3c4a5a'; ctx.lineWidth=5.5*s; ctx.lineCap='round';
+  const lp=moving?Math.sin(walk)*9:0;
+  ctx.beginPath(); ctx.moveTo(x-4*s,y-14*s+bob*.3); ctx.lineTo(x-4*s+lp*s,y); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(x+4*s,y-14*s+bob*.3); ctx.lineTo(x+4*s-lp*s,y); ctx.stroke();
+  /* cloak */
+  const flutter=Math.sin(game.t*5+walk)*2.4;
+  ctx.fillStyle=cloak; ctx.beginPath();
+  ctx.moveTo(x-12*s,y-40*s-bob);
+  ctx.quadraticCurveTo(x-15*s-face*flutter,y-12*s,x-10*s-face*5*s,y-4*s);
+  ctx.lineTo(x+10*s-face*3*s,y-4*s);
+  ctx.quadraticCurveTo(x+14*s,y-14*s,x+12*s,y-40*s-bob);
+  ctx.quadraticCurveTo(x,y-47*s-bob,x-12*s,y-40*s-bob); ctx.fill();
+  ctx.fillStyle='rgba(255,255,255,.18)'; ctx.beginPath();
+  ctx.ellipse(x+4*s,y-28*s-bob,5*s,13*s,.2,0,TAU); ctx.fill();
+  /* belt + satchel */
+  ctx.fillStyle='#8a5a33'; ctx.fillRect(x-10*s,y-24*s-bob,20*s,4.5*s);
+  ctx.fillStyle='#c98a2d'; roundRect(x+7*s,y-22*s-bob,9*s,10*s,2*s); ctx.fill();
+  /* arms */
+  ctx.strokeStyle=cloak; ctx.lineWidth=6*s;
+  const ap=moving?Math.sin(walk)*7:Math.sin(game.t*2+x)*1.5;
+  ctx.beginPath(); ctx.moveTo(x-10*s,y-38*s-bob); ctx.lineTo(x-15*s+ap*s,y-20*s-bob); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(x+10*s,y-38*s-bob); ctx.lineTo(x+15*s-ap*s,y-20*s-bob); ctx.stroke();
+  /* head + hair/hood */
+  ctx.fillStyle=skin; ctx.beginPath(); ctx.arc(x,y-50*s-bob,10.5*s,0,TAU); ctx.fill();
+  ctx.fillStyle=hat; ctx.beginPath();
+  ctx.arc(x,y-53*s-bob,11.5*s,Math.PI*.95,Math.PI*2.05); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(x-face*8*s,y-44*s-bob,4.5*s,9*s,face*.25,0,TAU); ctx.fill();
+  ctx.fillStyle='#2c2c34';
+  ctx.beginPath(); ctx.arc(x+face*3.6*s,y-50*s-bob,1.5*s,0,TAU); ctx.fill();
+  ctx.fillStyle='rgba(255,150,150,.55)';
+  ctx.beginPath(); ctx.arc(x+face*6.5*s,y-46.5*s-bob,2.6*s,0,TAU); ctx.fill();
+  if (isPlayer){
+    /* scarf + staff with sun crystal */
+    ctx.strokeStyle='#ffb703'; ctx.lineWidth=5*s;
+    ctx.beginPath(); ctx.moveTo(x-8*s,y-42*s-bob);
+    ctx.quadraticCurveTo(x-face*20*s,y-38*s-bob+flutter,x-face*27*s,y-28*s-bob+flutter*1.6);
+    ctx.stroke();
+    const sx=x+face*17*s, sy=y-20*s-bob;
+    ctx.strokeStyle='#7a4a26'; ctx.lineWidth=3.4*s;
+    ctx.beginPath(); ctx.moveTo(sx-face*4*s,sy+22*s); ctx.lineTo(sx+face*5*s,sy-30*s); ctx.stroke();
+    const pulse=.75+Math.sin(game.t*4)*.25;
+    glow(sx+face*6*s,sy-35*s,30*s*pulse,'rgba(255,205,80,A)',.75);
+    ctx.fillStyle='#ffd166'; ctx.save();
+    ctx.translate(sx+face*6*s,sy-35*s); ctx.rotate(game.t*1.4);
+    ctx.beginPath(); ctx.moveTo(0,-8*s); ctx.lineTo(4.5*s,0); ctx.lineTo(0,8*s);
+    ctx.lineTo(-4.5*s,0); ctx.closePath(); ctx.fill(); ctx.restore();
+  }
+}
+function drawSkiff(x,y,angle,mounted){
+  const bobY=Math.sin(game.t*2.2)*3-(mounted?10:0);
+  shadow(x,y+16,42,11,.3);
+  ctx.save(); ctx.translate(x,y+bobY); ctx.rotate(angle);
+  /* hull */
+  const hull=ctx.createLinearGradient(0,-18,0,18);
+  hull.addColorStop(0,'#a9713f'); hull.addColorStop(1,'#6e4423');
+  ctx.fillStyle=hull; ctx.beginPath();
+  ctx.moveTo(-42,-13); ctx.quadraticCurveTo(20,-20,48,0);
+  ctx.quadraticCurveTo(20,20,-42,13); ctx.quadraticCurveTo(-50,0,-42,-13); ctx.fill();
+  ctx.fillStyle='#d9b380'; ctx.beginPath();
+  ctx.moveTo(-36,-9); ctx.quadraticCurveTo(16,-14,40,0);
+  ctx.quadraticCurveTo(16,14,-36,9); ctx.quadraticCurveTo(-42,0,-36,-9); ctx.fill();
+  ctx.fillStyle='#8a5a33'; ctx.fillRect(-26,-7,34,14);
+  /* mast + sail */
+  ctx.strokeStyle='#5d3c1f'; ctx.lineWidth=4; ctx.lineCap='round';
+  ctx.beginPath(); ctx.moveTo(2,0); ctx.lineTo(2,-66); ctx.stroke();
+  const billow=Math.sin(game.t*2.6)*4;
+  const sail=ctx.createLinearGradient(0,-66,0,-4);
+  sail.addColorStop(0,'#fff6df'); sail.addColorStop(1,'#f2d8a0');
+  ctx.fillStyle=sail; ctx.beginPath();
+  ctx.moveTo(4,-64); ctx.quadraticCurveTo(38+billow,-38,6,-6);
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle='#e0658a'; ctx.beginPath();
+  ctx.moveTo(4,-64); ctx.quadraticCurveTo(24,-46,7,-30);
+  ctx.quadraticCurveTo(15,-47,4,-64); ctx.fill();
+  /* pennant + lantern */
+  ctx.fillStyle='#ffb703'; ctx.beginPath();
+  ctx.moveTo(2,-66); ctx.lineTo(24+Math.sin(game.t*7)*3,-61); ctx.lineTo(2,-56);
+  ctx.closePath(); ctx.fill();
+  glow(-38,-16,26,'rgba(255,190,80,A)',.8);
+  ctx.fillStyle='#ffca5f'; ctx.beginPath(); ctx.arc(-38,-16,4.5,0,TAU); ctx.fill();
+  ctx.restore();
+}
+function drawCastle(){
+  const x=3050,y=560,dark=darkness();
+  shadow(x+16,y+26,215,40,.3);
+  const stone='#cbbfae', stoneD='#a99a86';
+  /* curtain wall */
+  ctx.fillStyle=stone; roundRect(x-185,y-46,370,78,10); ctx.fill();
+  ctx.fillStyle=stoneD;
+  for (let i=0;i<11;i++) ctx.fillRect(x-178+i*34,y-62,20,20);
+  for (let i=0;i<26;i++) ctx.fillRect(x-175+hash2(i,3)*350,y-30+hash2(i,7)*52,16,3);
+  /* towers */
+  for (const [dx,h,r] of [[-165,190,44],[165,190,44],[-70,250,52],[75,225,48]]){
+    ctx.fillStyle=stone; roundRect(x+dx-r/2,y-h,r,h+30,8); ctx.fill();
+    ctx.fillStyle=stoneD; ctx.fillRect(x+dx-r/2,y-h,r,12);
+    ctx.fillStyle='#7a4a8c'; ctx.beginPath();
+    ctx.moveTo(x+dx-r/2-11,y-h+4); ctx.lineTo(x+dx,y-h-72);
+    ctx.lineTo(x+dx+r/2+11,y-h+4); ctx.closePath(); ctx.fill();
+    ctx.fillStyle='rgba(255,255,255,.22)'; ctx.beginPath();
+    ctx.moveTo(x+dx,y-h-72); ctx.lineTo(x+dx+r/2+11,y-h+4); ctx.lineTo(x+dx,y-h+4);
+    ctx.closePath(); ctx.fill();
+    ctx.fillStyle='#ffb703'; ctx.beginPath();
+    ctx.moveTo(x+dx,y-h-72); ctx.lineTo(x+dx+30+Math.sin(game.t*5+dx)*4,y-h-64);
+    ctx.lineTo(x+dx,y-h-55); ctx.closePath(); ctx.fill();
+    for (let wy=0;wy<3;wy++){
+      ctx.fillStyle=dark>.15?'#ffca5f':'#5a6b7d';
+      roundRect(x+dx-6,y-h+34+wy*46,12,20,6); ctx.fill();
+      if (dark>.15) glow(x+dx,y-h+44+wy*46,30,'rgba(255,190,80,A)',.4*dark);
+    }
+  }
+  /* keep + gate */
+  ctx.fillStyle='#d8cbb8'; roundRect(x-58,y-205,116,180,9); ctx.fill();
+  ctx.fillStyle='#8c4a6e'; ctx.beginPath();
+  ctx.moveTo(x-72,y-198); ctx.lineTo(x,y-282); ctx.lineTo(x+72,y-198);
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle='#ffd166'; ctx.font='34px Georgia,serif'; ctx.textAlign='center';
+  ctx.fillText('♛',x,y-222);
+  const open=BEACONS.every(b=>b.lit);
+  ctx.fillStyle=open?'#ffe9a8':'#4a3a2c';
+  ctx.beginPath(); ctx.moveTo(x-30,y+32); ctx.lineTo(x-30,y-52);
+  ctx.quadraticCurveTo(x,y-82,x+30,y-52); ctx.lineTo(x+30,y+32); ctx.closePath(); ctx.fill();
+  if (open) glow(x,y-24,120,'rgba(255,205,80,A)',.55+.2*Math.sin(game.t*3));
+  else { ctx.strokeStyle='#2c2118'; ctx.lineWidth=4;
+    for (let i=-2;i<=2;i++){ ctx.beginPath(); ctx.moveTo(x+i*12,y-58); ctx.lineTo(x+i*12,y+30); ctx.stroke(); } }
+  label(x,y-312,'♜ Crownpeak Castle',17,'#fff3d6');
+}
+function drawLighthouse(){
+  const x=3320,y=2030,dark=darkness();
+  shadow(x+12,y+14,58,15,.3);
+  for (let i=0;i<5;i++){
+    ctx.fillStyle=i%2?'#e8e2d4':'#c0392b';
+    const w=54-i*6;
+    ctx.beginPath(); ctx.moveTo(x-w/2,y-i*44); ctx.lineTo(x+w/2,y-i*44);
+    ctx.lineTo(x+(w-6)/2,y-(i+1)*44); ctx.lineTo(x-(w-6)/2,y-(i+1)*44);
+    ctx.closePath(); ctx.fill();
+  }
+  ctx.fillStyle='#33424f'; roundRect(x-24,y-248,48,30,5); ctx.fill();
+  const lampA=.55+dark*.45;
+  glow(x,y-233,60+dark*90,'rgba(255,220,120,A)',lampA);
+  ctx.fillStyle='#ffe9a8'; ctx.beginPath(); ctx.arc(x,y-233,12,0,TAU); ctx.fill();
+  ctx.fillStyle='#22303c'; ctx.beginPath();
+  ctx.moveTo(x-30,y-248); ctx.lineTo(x,y-284); ctx.lineTo(x+30,y-248);
+  ctx.closePath(); ctx.fill();
+  /* rotating beam */
+  if (dark>.08){ const a=game.t*.45;
+    for (const s of [0,Math.PI]){
+      const g=ctx.createLinearGradient(x,y-233,x+Math.cos(a+s)*520,y-233+Math.sin(a+s)*150);
+      g.addColorStop(0,'rgba(255,232,160,'+(.34*dark)+')');
+      g.addColorStop(1,'rgba(255,232,160,0)');
+      ctx.fillStyle=g; ctx.beginPath(); ctx.moveTo(x,y-233);
+      ctx.lineTo(x+Math.cos(a+s)*520,y-233+Math.sin(a+s)*150-52);
+      ctx.lineTo(x+Math.cos(a+s)*520,y-233+Math.sin(a+s)*150+52);
+      ctx.closePath(); ctx.fill(); } }
+  label(x,y-302,'✦ Tidewatch Lighthouse',15);
+}
+function drawWindmill(){
+  const x=760,y=1180;
+  shadow(x+12,y+12,66,16,.28);
+  ctx.fillStyle='#efe0c4'; ctx.beginPath();
+  ctx.moveTo(x-42,y); ctx.lineTo(x-26,y-168); ctx.lineTo(x+26,y-168);
+  ctx.lineTo(x+42,y); ctx.closePath(); ctx.fill();
+  ctx.fillStyle='rgba(160,120,80,.3)';
+  for (let i=0;i<4;i++) ctx.fillRect(x-36+i*6,y-38-i*36,72-i*12,4);
+  ctx.fillStyle='#b5452f'; ctx.beginPath();
+  ctx.moveTo(x-36,y-164); ctx.lineTo(x,y-216); ctx.lineTo(x+36,y-164);
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle='#6b4a2f'; roundRect(x-12,y-40,24,40,9); ctx.fill();
+  ctx.fillStyle=darkness()>.18?'#ffca5f':'#9fd4e8';
+  roundRect(x-9,y-118,18,22,4); ctx.fill();
+  /* sails */
+  ctx.save(); ctx.translate(x,y-178); ctx.rotate(game.t*.55);
+  for (let i=0;i<4;i++){ ctx.rotate(Math.PI/2);
+    ctx.strokeStyle='#7a5a38'; ctx.lineWidth=5; ctx.lineCap='round';
+    ctx.beginPath(); ctx.moveTo(0,0); ctx.lineTo(0,-118); ctx.stroke();
+    ctx.fillStyle='rgba(255,246,223,.94)'; ctx.beginPath();
+    ctx.moveTo(3,-112); ctx.lineTo(30,-104); ctx.lineTo(30,-34); ctx.lineTo(3,-28);
+    ctx.closePath(); ctx.fill();
+    ctx.strokeStyle='rgba(160,120,80,.6)'; ctx.lineWidth=1.6; ctx.stroke(); }
+  ctx.fillStyle='#8a5a33'; ctx.beginPath(); ctx.arc(0,0,11,0,TAU); ctx.fill();
+  ctx.restore();
+  label(x,y-248,'✿ The Old Windmill',15);
+}
+function drawBeacon(b){
+  const dark=darkness();
+  shadow(b.x+8,b.y+10,44,12,.3);
+  ctx.fillStyle='#b8a98f'; ctx.beginPath();
+  ctx.moveTo(b.x-30,b.y); ctx.lineTo(b.x-17,b.y-118);
+  ctx.lineTo(b.x+17,b.y-118); ctx.lineTo(b.x+30,b.y); ctx.closePath(); ctx.fill();
+  ctx.fillStyle='rgba(120,105,85,.5)';
+  for (let i=0;i<4;i++) ctx.fillRect(b.x-26+i*3,b.y-26-i*26,52-i*6,4);
+  ctx.fillStyle='#6e5a44'; roundRect(b.x-26,b.y-136,52,20,5); ctx.fill();
+  if (b.lit){
+    const fl=1+Math.sin(game.t*9+b.x)*.14;
+    glow(b.x,b.y-152,150+dark*160,'rgba(255,180,60,A)',.75);
+    ctx.fillStyle='#ff9f1c'; ctx.beginPath();
+    ctx.ellipse(b.x,b.y-152,17,30*fl,0,0,TAU); ctx.fill();
+    ctx.fillStyle='#ffd166'; ctx.beginPath();
+    ctx.ellipse(b.x,b.y-148,10,20*fl,0,0,TAU); ctx.fill();
+    ctx.fillStyle='#fff6df'; ctx.beginPath();
+    ctx.ellipse(b.x,b.y-142,5,11*fl,0,0,TAU); ctx.fill();
+    if (rnd()<.5) particles.push({x:b.x+rr(-10,10),y:b.y-160,
+      vx:rr(-14,14),vy:rr(-70,-36),life:.9,max:.9,color:'#ffb703',size:rr(1.6,3)});
+    /* pillar of light */
+    const g=ctx.createLinearGradient(0,b.y-520,0,b.y-150);
+    g.addColorStop(0,'rgba(255,205,90,0)'); g.addColorStop(1,'rgba(255,205,90,.30)');
+    ctx.fillStyle=g; ctx.fillRect(b.x-13,b.y-520,26,370);
+  } else {
+    ctx.fillStyle='#4a4238'; ctx.beginPath();
+    ctx.ellipse(b.x,b.y-128,15,8,0,0,TAU); ctx.fill();
+    label(b.x,b.y-162,'needs 3 ☀',12,'#ffe9a8');
+  }
+  label(b.x,b.y+30,b.name,13.5);
+}
+function drawFountain(){
+  const x=VILLAGE.x,y=VILLAGE.y;
+  shadow(x,y+16,72,18,.25);
+  ctx.fillStyle='#cfc4ae'; ctx.beginPath(); ctx.ellipse(x,y,66,34,0,0,TAU); ctx.fill();
+  const wg=ctx.createRadialGradient(x-14,y-8,4,x,y,60);
+  wg.addColorStop(0,'#bfeaf2'); wg.addColorStop(1,'#4aa3c4');
+  ctx.fillStyle=wg; ctx.beginPath(); ctx.ellipse(x,y-3,56,27,0,0,TAU); ctx.fill();
+  ctx.fillStyle='#b8a98f'; roundRect(x-8,y-58,16,56,5); ctx.fill();
+  ctx.fillStyle='#cfc4ae'; ctx.beginPath(); ctx.ellipse(x,y-58,26,12,0,0,TAU); ctx.fill();
+  ctx.strokeStyle='rgba(220,245,255,.85)'; ctx.lineWidth=2.4; ctx.lineCap='round';
+  for (let i=0;i<6;i++){ const a=i/6*TAU+game.t*.4;
+    ctx.beginPath(); ctx.moveTo(x,y-74);
+    ctx.quadraticCurveTo(x+Math.cos(a)*30,y-92,x+Math.cos(a)*46,y-16+Math.sin(a)*10);
+    ctx.stroke(); }
+  ctx.fillStyle='#ffd166'; ctx.beginPath(); ctx.arc(x,y-80,6,0,TAU); ctx.fill();
+  glow(x,y-80,34,'rgba(255,205,80,A)',.6);
+}
+function drawBridge(){
+  /* stone bridge where the castle road crosses the river */
+  const y=1030, x=riverX(y);
+  ctx.save(); ctx.translate(x,y); ctx.rotate(.32);
+  shadow(0,20,150,20,.25);
+  ctx.fillStyle='#c9b99c'; roundRect(-150,-24,300,48,10); ctx.fill();
+  ctx.fillStyle='#e0d2b2'; roundRect(-150,-24,300,16,8); ctx.fill();
+  ctx.fillStyle='rgba(140,120,92,.65)';
+  for (let i=0;i<9;i++) ctx.fillRect(-140+i*33,-4,4,24);
+  ctx.fillStyle='#a98f6d';
+  for (let i=0;i<7;i++){ ctx.fillRect(-138+i*44,-38,9,18); ctx.fillRect(-138+i*44,20,9,18); }
+  ctx.restore();
+  label(x,y-58,'Ford Bridge',12.5);
+}
+function drawShard(s){
+  if (s.taken) return;
+  const bob=Math.sin(game.t*2.4+s.ph)*6, y=s.y-30+bob;
+  glow(s.x,y,52,'rgba(255,200,70,A)',.8);
+  ctx.save(); ctx.translate(s.x,y); ctx.rotate(Math.sin(game.t*1.6+s.ph)*.35);
+  const g=ctx.createLinearGradient(0,-22,0,22);
+  g.addColorStop(0,'#fff3c4'); g.addColorStop(.5,'#ffd166'); g.addColorStop(1,'#f59e0b');
+  ctx.fillStyle=g; ctx.beginPath();
+  ctx.moveTo(0,-24); ctx.lineTo(11,0); ctx.lineTo(0,24); ctx.lineTo(-11,0);
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle='rgba(255,255,255,.75)'; ctx.beginPath();
+  ctx.moveTo(0,-24); ctx.lineTo(5,0); ctx.lineTo(0,8); ctx.lineTo(-4,0);
+  ctx.closePath(); ctx.fill();
+  ctx.restore();
+  ctx.strokeStyle='rgba(255,215,120,'+(.5+.3*Math.sin(game.t*3+s.ph))+')';
+  ctx.lineWidth=2; ctx.beginPath();
+  ctx.ellipse(s.x,s.y+8,20+Math.sin(game.t*3+s.ph)*4,7,0,0,TAU); ctx.stroke();
+}
+function drawWisp(w){
+  if (!w.alive) return;
+  const y=w.y-20+Math.sin(game.t*3+w.ph)*6, dark=darkness();
+  glow(w.x,y,54,'rgba(150,110,255,A)',.35+dark*.5);
+  const g=ctx.createRadialGradient(w.x-6,y-8,3,w.x,y,26);
+  g.addColorStop(0,'rgba(230,220,255,.95)'); g.addColorStop(1,'rgba(120,85,220,.25)');
+  ctx.fillStyle=g; ctx.beginPath();
+  ctx.moveTo(w.x-19,y+8);
+  ctx.quadraticCurveTo(w.x-21,y-20,w.x,y-24);
+  ctx.quadraticCurveTo(w.x+21,y-20,w.x+19,y+8);
+  for (let i=0;i<4;i++) ctx.quadraticCurveTo(w.x+14-i*9,y+20+Math.sin(game.t*8+w.ph+i)*4,w.x+9-i*9,y+8);
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle='#2c1e4e';
+  ctx.beginPath(); ctx.arc(w.x-6,y-6,3,0,TAU); ctx.fill();
+  ctx.beginPath(); ctx.arc(w.x+6,y-6,3,0,TAU); ctx.fill();
+  ctx.strokeStyle='#2c1e4e'; ctx.lineWidth=2;
+  ctx.beginPath(); ctx.arc(w.x,y+4,4,Math.PI*1.1,Math.PI*1.9); ctx.stroke();
+}
+/* ---------- main render ---------- */
+function render(){
+  const W=innerWidth,H=innerHeight,{d:dark,golden}=sunTint();
+  ctx.fillStyle='#1a5a7d'; ctx.fillRect(0,0,W,H);
+  ctx.save();
+  ctx.translate(W/2,H/2); ctx.scale(cam.zoom,cam.zoom); ctx.translate(-cam.x,-cam.y);
+  const vx=cam.x-W/2/cam.zoom-90, vy=cam.y-H/2/cam.zoom-90;
+  const vw=W/cam.zoom+180, vh=H/cam.zoom+180;
+  const onScreen=(x,y,m=90)=>x>vx-m&&x<vx+vw+m&&y>vy-m&&y<vy+vh+m;
+
+  ctx.drawImage(terrain,0,0,WORLD.w,WORLD.h);
+  /* animated water sparkle */
+  ctx.fillStyle='rgba(255,255,255,.5)';
+  for (let i=0;i<130;i++){
+    const x=vx+hash2(i,Math.floor(game.t*1.4))*vw;
+    const y=vy+hash2(i+500,Math.floor(game.t*1.4))*vh;
+    if (isWater(x,y)){ const tw=.25+.55*Math.abs(Math.sin(game.t*2.4+i));
+      ctx.globalAlpha=tw*.55; ctx.fillRect(x,y,9,2); }
+  }
+  ctx.globalAlpha=1;
+  /* flowers + rocks */
+  for (const f of flowers) if (onScreen(f.x,f.y,10)){
+    ctx.fillStyle=f.c; ctx.beginPath(); ctx.arc(f.x,f.y,f.s,0,TAU); ctx.fill();
+    ctx.fillStyle='rgba(255,255,255,.8)'; ctx.beginPath();
+    ctx.arc(f.x,f.y,f.s*.38,0,TAU); ctx.fill(); }
+  for (const r of rocks) if (onScreen(r.x,r.y,40)){
+    shadow(r.x+4,r.y+3,r.s,r.s*.34,.2);
+    ctx.fillStyle='rgb('+(138*r.shade|0)+','+(134*r.shade|0)+','+(126*r.shade|0)+')';
+    ctx.beginPath(); ctx.ellipse(r.x,r.y,r.s,r.s*.68,r.a,0,TAU); ctx.fill();
+    ctx.fillStyle='rgba(255,255,255,.22)'; ctx.beginPath();
+    ctx.ellipse(r.x-r.s*.3,r.y-r.s*.3,r.s*.5,r.s*.3,r.a,0,TAU); ctx.fill(); }
+
+  drawBridge();
+  /* route to objective */
+  const quest=QUESTS[game.stage], target=quest.target&&quest.target();
+  if (target && !game.showMap){
+    ctx.strokeStyle='rgba(255,220,130,.85)'; ctx.lineWidth=3.4;
+    ctx.setLineDash([2,15]); ctx.lineCap='round';
+    ctx.lineDashOffset=-game.t*46;
+    ctx.beginPath(); ctx.moveTo(player.x,player.y-8);
+    const mx=(player.x+target.x)/2, my=(player.y+target.y)/2-90;
+    ctx.quadraticCurveTo(mx,my,target.x,target.y-14); ctx.stroke();
+    ctx.setLineDash([]);
+    const pu=1+Math.sin(game.t*4)*.16;
+    ctx.strokeStyle='rgba(255,209,102,.95)'; ctx.lineWidth=3;
+    ctx.beginPath(); ctx.ellipse(target.x,target.y+6,30*pu,11*pu,0,0,TAU); ctx.stroke();
+    label(target.x,target.y-78,'◆',18,'#ffd166');
+  }
+  if (game.waypoint){
+    ctx.strokeStyle='#8ecae6'; ctx.lineWidth=3;
+    ctx.beginPath(); ctx.ellipse(game.waypoint.x,game.waypoint.y,20,8,0,0,TAU); ctx.stroke();
+    label(game.waypoint.x,game.waypoint.y-26,'⚑',20,'#bfe8ff');
+  }
+
+  /* y-sorted world */
+  const drawables=[];
+  for (const t of trees) if (onScreen(t.x,t.y,110)) drawables.push({y:t.y,f:()=>drawTree(t)});
+  for (const h of houses) if (onScreen(h.x,h.y,220)) drawables.push({y:h.y,f:()=>drawHouse(h)});
+  for (const s of sheep) if (onScreen(s.x,s.y)) drawables.push({y:s.y,f:()=>{
+    shadow(s.x,s.y+2,17,6,.22);
+    ctx.fillStyle='#f6f1e6';
+    for (const [dx,dy,r] of [[-10,-12,11],[0,-16,13],[11,-12,11],[0,-9,12]]){
+      ctx.beginPath(); ctx.arc(s.x+dx,s.y+dy+Math.sin(s.ph)*1.2,r,0,TAU); ctx.fill(); }
+    ctx.fillStyle='#4a4038'; ctx.beginPath();
+    ctx.ellipse(s.x+19,s.y-13,6.5,5,.3,0,TAU); ctx.fill();
+    ctx.strokeStyle='#4a4038'; ctx.lineWidth=3;
+    ctx.beginPath(); ctx.moveTo(s.x-8,s.y-4); ctx.lineTo(s.x-8,s.y+2);
+    ctx.moveTo(s.x+8,s.y-4); ctx.lineTo(s.x+8,s.y+2); ctx.stroke();
+  }});
+  drawables.push({y:VILLAGE.y+40,f:drawFountain});
+  drawables.push({y:620,f:drawCastle});
+  drawables.push({y:2060,f:drawLighthouse});
+  drawables.push({y:1190,f:drawWindmill});
+  for (const b of BEACONS) drawables.push({y:b.y,f:()=>drawBeacon(b)});
+  for (const s of shards) drawables.push({y:s.y,f:()=>drawShard(s)});
+  for (const n of npcs) drawables.push({y:n.y,f:()=>{
+    drawCharacter(n.x,n.y,n.face,n.ph,n.moving,n.color,'#f2c9a0',n.color,.92);
+    if (dist(player.x,player.y,n.x,n.y)<300) label(n.x,n.y-82,n.name,13);
+    if (dist(player.x,player.y,n.x,n.y)<78)
+      label(n.x,n.y-102,'E · talk',12,'#ffe9a8');
+  }});
+  for (const w of wisps) drawables.push({y:w.y,f:()=>drawWisp(w)});
+  if (!player.mounted) drawables.push({y:skiff.y,f:()=>{
+    drawSkiff(skiff.x,skiff.y,skiff.angle,false);
+    if (dist(player.x,player.y,skiff.x,skiff.y)<330)
+      label(skiff.x,skiff.y-96,'⛵ wind-skiff · F to ride',13.5,'#d8f3ff');
+  }});
+  drawables.push({y:player.y+1,f:()=>{
+    if (player.mounted){
+      drawSkiff(player.x,player.y,skiff.angle,true);
+      drawCharacter(player.x,player.y-16,player.face,player.walk,false,
+        '#2a7f8f','#f2c9a0','#e0658a',1,true);
+    } else {
+      if (isWater(player.x,player.y)){
+        ctx.strokeStyle='rgba(220,245,255,.8)'; ctx.lineWidth=2.4;
+        ctx.beginPath(); ctx.ellipse(player.x,player.y-2,
+          24+Math.sin(game.t*5)*4,9,0,0,TAU); ctx.stroke();
+      }
+      if (player.hurtCd>.55) ctx.globalAlpha=.55;
+      drawCharacter(player.x,player.y,player.face,player.walk,player.moving,
+        '#2a7f8f','#f2c9a0','#e0658a',1,true);
+      ctx.globalAlpha=1;
+    }
+    label(player.x,player.y-96,'✦ you',12,'#ffffff');
+  }});
+  drawables.sort((a,b)=>a.y-b.y).forEach(o=>o.f());
+
+  /* bolts + particles + floaters */
+  for (const b of bolts){ glow(b.x,b.y,30,'rgba(255,215,90,A)',.9);
+    ctx.fillStyle='#fff6df'; ctx.beginPath(); ctx.arc(b.x,b.y,5,0,TAU); ctx.fill(); }
+  for (const p of particles){ ctx.globalAlpha=clamp(p.life/p.max,0,1);
+    ctx.fillStyle=p.color; ctx.beginPath(); ctx.arc(p.x,p.y,p.size,0,TAU); ctx.fill(); }
+  ctx.globalAlpha=1;
+  for (const f of floaters){ ctx.globalAlpha=clamp(f.life,0,1);
+    label(f.x,f.y,f.text,16,f.color); }
+  ctx.globalAlpha=1;
+  /* birds */
+  ctx.strokeStyle='rgba(40,55,70,.75)'; ctx.lineWidth=2.2; ctx.lineCap='round';
+  for (const b of birds) if (onScreen(b.x,b.y,30)){
+    const flap=Math.sin(game.t*9+b.ph)*5, dir=b.vx>0?1:-1;
+    ctx.beginPath();
+    ctx.moveTo(b.x-11*dir,b.y-flap); ctx.quadraticCurveTo(b.x-3*dir,b.y+2,b.x,b.y);
+    ctx.quadraticCurveTo(b.x+3*dir,b.y+2,b.x+11*dir,b.y-flap); ctx.stroke(); }
+  /* drifting cloud shadows */
+  for (let i=0;i<7;i++){
+    const cx=((i*731+game.t*16)%(WORLD.w+700))-350;
+    const cy=300+hash2(i,9)*(WORLD.h-600)+Math.sin(game.t*.12+i)*40;
+    if (onScreen(cx,cy,340)){
+      ctx.fillStyle='rgba(30,55,60,.075)';
+      for (const [dx,dy,r] of [[0,0,105],[-78,18,70],[82,14,76],[20,-30,66]]){
+        ctx.beginPath(); ctx.ellipse(cx+dx,cy+dy,r,r*.42,0,0,TAU); ctx.fill(); } }
+  }
+  ctx.restore();
+
+  /* ---- atmosphere ---- */
+  if (golden>.03){ ctx.fillStyle='rgba(255,150,60,'+(golden*.16)+')';
+    ctx.fillRect(0,0,W,H); }
+  if (dark>.02){ ctx.fillStyle='rgba(10,18,52,'+(dark*.52)+')'; ctx.fillRect(0,0,W,H);
+    /* stars */
+    ctx.fillStyle='#fff';
+    for (let i=0;i<130;i++){ const x=hash2(i,31)*W, y=hash2(i,77)*H*.7;
+      ctx.globalAlpha=dark*(.35+.65*Math.abs(Math.sin(game.t*1.6+i*2.1)));
+      ctx.fillRect(x,y,2,2); }
+    ctx.globalAlpha=1;
+    /* moon */
+    const mx=W-150,my=96;
+    glow(mx,my,86*dark,'rgba(220,232,255,A)',.5*dark);
+    ctx.fillStyle='rgba(245,248,255,'+(.35+.65*dark)+')';
+    ctx.beginPath(); ctx.arc(mx,my,27,0,TAU); ctx.fill();
+    ctx.fillStyle='rgba(190,205,228,'+(.5*dark)+')';
+    ctx.beginPath(); ctx.arc(mx-8,my-5,6,0,TAU); ctx.fill();
+    ctx.beginPath(); ctx.arc(mx+9,my+10,4.5,0,TAU); ctx.fill();
+    /* fireflies */
+    for (let i=0;i<42;i++){
+      const x=(hash2(i,5)*W+Math.sin(game.t*.7+i*2.4)*46+W)%W;
+      const y=(hash2(i,15)*H+Math.cos(game.t*.9+i*1.7)*34+H)%H;
+      const a=dark*Math.max(0,Math.sin(game.t*2.2+i*3.1));
+      if (a>.05){ glow(x,y,15,'rgba(255,230,130,A)',a*.85);
+        ctx.fillStyle='rgba(255,240,170,'+a+')';
+        ctx.beginPath(); ctx.arc(x,y,2.1,0,TAU); ctx.fill(); } }
+  }
+  if (game.rain>.02){
+    ctx.strokeStyle='rgba(190,225,255,'+(.5*game.rain)+')'; ctx.lineWidth=1.6;
+    ctx.beginPath();
+    for (let i=0;i<190;i++){
+      const x=(hash2(i,3)*W+game.t*260)%W, y=(hash2(i,8)*H+game.t*820)%H;
+      ctx.moveTo(x,y); ctx.lineTo(x-6,y+17); }
+    ctx.stroke();
+    ctx.fillStyle='rgba(70,100,140,'+(.14*game.rain)+')'; ctx.fillRect(0,0,W,H);
+  }
+  if (game.weather==='fog'){
+    for (let i=0;i<6;i++){ const y=(i/6)*H+Math.sin(game.t*.25+i*2)*26;
+      const g=ctx.createLinearGradient(0,y-70,0,y+70);
+      g.addColorStop(0,'rgba(235,242,245,0)');
+      g.addColorStop(.5,'rgba(235,242,245,.30)');
+      g.addColorStop(1,'rgba(235,242,245,0)');
+      ctx.fillStyle=g; ctx.fillRect(0,y-70,W,140); }
+  }
+  /* vignette */
+  const vg=ctx.createRadialGradient(W/2,H/2,Math.min(W,H)*.42,W/2,H/2,Math.max(W,H)*.78);
+  vg.addColorStop(0,'rgba(0,0,0,0)'); vg.addColorStop(1,'rgba(6,18,26,.38)');
+  ctx.fillStyle=vg; ctx.fillRect(0,0,W,H);
+
+  drawHUD(W,H);
+  if (game.showMap) drawBigMap(W,H);
+  if (game.showHelp) drawHelp(W,H);
+}
+function panel(x,y,w,h){
+  ctx.fillStyle='rgba(16,34,40,.72)'; roundRect(x,y,w,h,14); ctx.fill();
+  ctx.strokeStyle='rgba(255,217,150,.55)'; ctx.lineWidth=1.6; ctx.stroke();
+}
+function drawHUD(W,H){
+  /* title + quest (top-left) */
+  panel(18,16,372,112);
+  ctx.textAlign='left';
+  ctx.fillStyle='#ffd98a'; ctx.font='700 25px Georgia,serif';
+  ctx.fillText('✦ AURELIA VALE',36,50);
+  ctx.fillStyle='rgba(255,243,214,.85)'; ctx.font='italic 13.5px Georgia,serif';
+  ctx.fillText('The Sunken Crown — an open-world adventure',36,71);
+  const q=QUESTS[game.stage];
+  ctx.fillStyle='#ffe9a8'; ctx.font='700 15.5px Georgia,serif';
+  ctx.fillText('◆ '+q.title,36,97);
+  ctx.fillStyle='#eaf6f2'; ctx.font='14px Georgia,serif';
+  let extra='';
+  if (game.stage===1) extra='  ('+Math.min(player.shards,8)+'/8)';
+  if (game.stage===2) extra='  ('+BEACONS.filter(b=>b.lit).length+'/3 lit)';
+  ctx.fillText(q.text+extra,36,118);
+  /* clock + weather (top-center) */
+  panel(W/2-118,16,236,44);
+  ctx.textAlign='center'; ctx.fillStyle='#fff3d6'; ctx.font='600 16px Georgia,serif';
+  const wIcon=game.weather==='rain'?'🌧':game.weather==='fog'?'🌫':'☀';
+  ctx.fillText((darkness()>.45?'☾ ':'☀ ')+clockLabel()+'  '+wIcon,W/2,45);
+  /* compass strip */
+  const dirs=['N','NE','E','SE','S','SW','W','NW'];
+  const heading=((Math.atan2(player.vy,player.vx)+Math.PI/2)/TAU*8+8)%8;
+  ctx.font='700 13px Georgia,serif';
+  dirs.forEach((d2,i)=>{ const off=((i-heading+12)%8)-4;
+    if (Math.abs(off)<2.6){ ctx.fillStyle=i===0?'#ffd166':'rgba(255,243,214,.8)';
+      ctx.fillText(d2,W/2+off*52,82); } });
+  drawMinimap(W-238,16,220,158);
+  /* vitals (bottom-left) */
+  panel(18,H-104,300,86);
+  const bar=(y,val,col,icon)=>{
+    ctx.fillStyle='rgba(255,255,255,.16)'; roundRect(58,y,196,13,6); ctx.fill();
+    ctx.fillStyle=col; roundRect(58,y,196*clamp(val,0,100)/100,13,6); ctx.fill();
+    ctx.font='15px Georgia,serif'; ctx.textAlign='left'; ctx.fillStyle='#fff3d6';
+    ctx.fillText(icon,34,y+12); };
+  bar(H-86,player.hp,'#ff7d8a','♥');
+  bar(H-62,player.stamina,'#8fd97a','⚡');
+  ctx.font='600 15.5px Georgia,serif'; ctx.fillStyle='#ffe9a8';
+  ctx.fillText('☀ '+player.shards+' shards    🔥 '+BEACONS.filter(b=>b.lit).length+'/3 beacons    ✦ '+game.kills+' wisps',34,H-30);
+  /* controls hint (bottom-right) */
+  panel(W-392,H-64,374,46);
+  ctx.textAlign='center'; ctx.fillStyle='rgba(255,243,214,.92)';
+  ctx.font='13.5px Georgia,serif';
+  ctx.fillText('WASD move · E talk · F skiff · Click cast · M map · H help',W-205,H-36);
+  /* interact prompt */
+  const nearNpc=npcs.find(n=>dist(player.x,player.y,n.x,n.y)<78);
+  const nearBeacon=BEACONS.find(b=>!b.lit&&dist(player.x,player.y,b.x,b.y)<105);
+  const nearSkiff=!player.mounted&&dist(player.x,player.y,skiff.x,skiff.y)<95;
+  const prompt=nearNpc?'E — talk to '+nearNpc.name
+    :nearBeacon?'E — light the '+nearBeacon.name+' (3 ☀)'
+    :nearSkiff?'F — ride the wind-skiff':null;
+  if (prompt && !game.dialogue){
+    ctx.font='700 17px Georgia,serif';
+    const w=ctx.measureText(prompt).width+44;
+    panel(W/2-w/2,H-128,w,42);
+    ctx.fillStyle='#ffe9a8'; ctx.fillText(prompt,W/2,H-101);
+  }
+  /* dialogue */
+  if (game.dialogue){
+    panel(W/2-380,H-196,760,118);
+    ctx.textAlign='left'; ctx.fillStyle='#ffd98a';
+    ctx.font='700 19px Georgia,serif';
+    ctx.fillText(game.dialogue.name,W/2-348,H-158);
+    ctx.fillStyle='#f4efe2'; ctx.font='17px Georgia,serif';
+    wrapText(game.dialogue.text,W/2-348,H-128,696,24);
+    ctx.fillStyle='rgba(255,233,168,.8)'; ctx.font='italic 13px Georgia,serif';
+    ctx.textAlign='right'; ctx.fillText('E to close',W/2+348,H-92);
+  }
+  /* toast */
+  if (game.toastT>0 && game.toast){
+    ctx.globalAlpha=clamp(game.toastT,0,1);
+    ctx.font='600 17px Georgia,serif';
+    const w=ctx.measureText(game.toast).width+52;
+    panel(W/2-w/2,96,w,44);
+    ctx.textAlign='center'; ctx.fillStyle='#fff3d6';
+    ctx.fillText(game.toast,W/2,124);
+    ctx.globalAlpha=1;
+  }
+  if (game.won){
+    ctx.textAlign='center'; ctx.fillStyle='#ffd166';
+    ctx.font='700 30px Georgia,serif';
+    ctx.shadowColor='rgba(255,180,60,.8)'; ctx.shadowBlur=22;
+    ctx.fillText('♛ Keeper of the Vale ♛',W/2,168);
+    ctx.shadowBlur=0;
+  }
+}
+function wrapText(text,x,y,maxW,lh){
+  const words=text.split(' '); let line='',yy=y;
+  for (const word of words){
+    if (ctx.measureText(line+word).width>maxW){ ctx.fillText(line,x,yy); line=''; yy+=lh; }
+    line+=word+' ';
+  }
+  ctx.fillText(line,x,yy);
+}
+function drawMinimap(x,y,w,h){
+  panel(x-6,y-6,w+12,h+34);
+  ctx.save(); roundRect(x,y,w,h,10); ctx.clip();
+  ctx.drawImage(terrain,x,y,w,h);
+  const mx=wx=>x+wx/WORLD.w*w, my=wy=>y+wy/WORLD.h*h;
+  /* route */
+  const q=QUESTS[game.stage], target=q.target&&q.target();
+  if (target){ ctx.strokeStyle='rgba(255,220,130,.95)'; ctx.lineWidth=2.4;
+    ctx.setLineDash([3,6]); ctx.lineDashOffset=-game.t*22;
+    ctx.beginPath(); ctx.moveTo(mx(player.x),my(player.y));
+    ctx.quadraticCurveTo(mx((player.x+target.x)/2),my((player.y+target.y)/2-160),
+      mx(target.x),my(target.y)); ctx.stroke(); ctx.setLineDash([]);
+    ctx.fillStyle='#ffd166'; ctx.font='15px Georgia,serif'; ctx.textAlign='center';
+    ctx.fillText('◆',mx(target.x),my(target.y)+5); }
+  for (const lm of LANDMARKS){ ctx.fillStyle='rgba(255,248,230,.95)';
+    ctx.font='11px Georgia,serif'; ctx.textAlign='center';
+    ctx.fillText(lm.icon,mx(lm.x),my(lm.y)+4); }
+  for (const b of BEACONS){ ctx.fillStyle=b.lit?'#ffb703':'rgba(255,255,255,.55)';
+    ctx.beginPath(); ctx.arc(mx(b.x),my(b.y),3.4,0,TAU); ctx.fill(); }
+  for (const s of shards) if(!s.taken){ ctx.fillStyle='#ffd166';
+    ctx.beginPath(); ctx.arc(mx(s.x),my(s.y),2.2,0,TAU); ctx.fill(); }
+  ctx.font='13px Georgia,serif'; ctx.fillText('⛵',mx(skiff.x),my(skiff.y)+4);
+  /* player arrow */
+  ctx.save(); ctx.translate(mx(player.x),my(player.y));
+  ctx.rotate(Math.atan2(player.vy,player.vx)+Math.PI/2);
+  ctx.fillStyle='#fff'; ctx.strokeStyle='#2a7f8f'; ctx.lineWidth=1.6;
+  ctx.beginPath(); ctx.moveTo(0,-8); ctx.lineTo(5.5,6); ctx.lineTo(0,2.6);
+  ctx.lineTo(-5.5,6); ctx.closePath(); ctx.fill(); ctx.stroke();
+  ctx.restore(); ctx.restore();
+  ctx.textAlign='center'; ctx.fillStyle='#ffe9a8';
+  ctx.font='700 12.5px Georgia,serif';
+  ctx.fillText('AURELIA VALE · M = map',x+w/2,y+h+21);
+}
+function drawBigMap(W,H){
+  ctx.fillStyle='rgba(8,22,30,.78)'; ctx.fillRect(0,0,W,H);
+  const h=Math.min(H*.76,760), w=h*WORLD.w/WORLD.h;
+  const x=(W-w)/2, y=(H-h)/2+16;
+  panel(x-16,y-58,w+32,h+92);
+  ctx.textAlign='center'; ctx.fillStyle='#ffd98a';
+  ctx.font='700 30px Georgia,serif';
+  ctx.fillText('✦ The Vale of Aurelia ✦',W/2,y-22);
+  ctx.save(); roundRect(x,y,w,h,14); ctx.clip();
+  ctx.drawImage(terrain,x,y,w,h);
+  const mx=wx=>x+wx/WORLD.w*w, my=wy=>y+wy/WORLD.h*h;
+  const q=QUESTS[game.stage], target=q.target&&q.target();
+  if (target){ ctx.strokeStyle='rgba(255,220,130,.95)'; ctx.lineWidth=3.4;
+    ctx.setLineDash([4,10]); ctx.lineDashOffset=-game.t*30;
+    ctx.beginPath(); ctx.moveTo(mx(player.x),my(player.y));
+    ctx.quadraticCurveTo(mx((player.x+target.x)/2),my((player.y+target.y)/2-200),
+      mx(target.x),my(target.y)); ctx.stroke(); ctx.setLineDash([]); }
+  ctx.restore();
+  for (const lm of LANDMARKS){
+    label(mx(lm.x),my(lm.y)-12,lm.icon+' '+lm.name,16,'#fff8e6'); }
+  for (const b of BEACONS)
+    label(mx(b.x),my(b.y)+38,(b.lit?'🔥 ':'○ ')+b.name,13.5,b.lit?'#ffd98a':'#e8e2d4');
+  for (const s of shards) if(!s.taken){
+    ctx.fillStyle='#ffd166'; ctx.beginPath();
+    ctx.arc(mx(s.x),my(s.y),4,0,TAU); ctx.fill(); }
+  ctx.font='20px Georgia,serif'; ctx.textAlign='center';
+  ctx.fillText('⛵',mx(skiff.x),my(skiff.y)+7);
+  glow(mx(player.x),my(player.y),34,'rgba(255,255,255,A)',.8);
+  label(mx(player.x),my(player.y)-18,'✦ you are here',16,'#ffffff');
+  ctx.fillStyle='#ffe9a8'; ctx.font='italic 15px Georgia,serif';
+  ctx.fillText('Follow the golden route · M to close · right-click in the world to mark your own waypoint',W/2,y+h+30);
+}
+function drawHelp(W,H){
+  ctx.fillStyle='rgba(8,22,30,.72)'; ctx.fillRect(0,0,W,H);
+  panel(W/2-330,H/2-250,660,500);
+  ctx.textAlign='center'; ctx.fillStyle='#ffd98a';
+  ctx.font='700 30px Georgia,serif';
+  ctx.fillText('How to play',W/2,H/2-198);
+  ctx.fillStyle='#f4efe2'; ctx.font='17.5px Georgia,serif'; ctx.textAlign='left';
+  const lines=[
+    'WASD / arrows — walk the Vale        Shift — sprint',
+    'E — talk, light beacons, read landmarks',
+    'F — board / leave the wind-skiff (crosses water!)',
+    'Mouse click — cast a bolt of light at wisps',
+    'Right-click — mark a waypoint and walk the route',
+    'Space — dash        M — full map        H — this help',
+    'T — let time flow on        R — call new weather',
+    '',
+    'The quest: hear Elder Maren, gather 8 Sun Shards,',
+    'relight the three Dawn Beacons (3 shards each),',
+    'then enter the Crown Gate atop Crownpeak Castle.',
+    '',
+    'Day turns to night; rain and fog roll through.',
+    'Wisps grow bold after dusk — keep your staff bright.',
+  ];
+  lines.forEach((l,i)=>ctx.fillText(l,W/2-282,H/2-148+i*30));
+}
+function frame(now){
+  const dt=clamp((now-last)/1000,0,.05); last=now;
+  update(dt); render();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+/* expose a tiny handle for automated play-tests */
+window.AURELIA={player,game,BEACONS,shards,npcs,skiff,interact,toggleMount};
+</script>
+</body>
+</html>
